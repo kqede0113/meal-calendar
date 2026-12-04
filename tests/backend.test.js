@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import worker,{digest} from '../backend/worker/index.js';
 function fixture() {
-  const sql=new DatabaseSync(':memory:');sql.exec('PRAGMA foreign_keys=ON');sql.exec(readFileSync(new URL('../backend/drizzle/0000_shared_calendar.sql',import.meta.url),'utf8'));sql.exec(readFileSync(new URL('../backend/drizzle/0001_device_profiles.sql',import.meta.url),'utf8'));sql.exec(readFileSync(new URL('../backend/drizzle/0002_name_sessions.sql',import.meta.url),'utf8'));
+  const sql=new DatabaseSync(':memory:');sql.exec('PRAGMA foreign_keys=ON');sql.exec(readFileSync(new URL('../backend/drizzle/0000_shared_calendar.sql',import.meta.url),'utf8'));sql.exec(readFileSync(new URL('../backend/drizzle/0001_device_profiles.sql',import.meta.url),'utf8'));sql.exec(readFileSync(new URL('../backend/drizzle/0002_name_sessions.sql',import.meta.url),'utf8'));sql.exec(readFileSync(new URL('../backend/drizzle/0003_eating_out.sql',import.meta.url),'utf8'));
   const db={prepare(query){const s={args:[],bind(...args){this.args=args;return this;},async first(){return sql.prepare(query).get(...this.args)||null;},async all(){return {results:sql.prepare(query).all(...this.args)};},async run(){const result=sql.prepare(query).run(...this.args);return {meta:{changes:result.changes}};}};return s;},async batch(statements){sql.exec('BEGIN');try{const r=[];for(const s of statements)r.push(await s.all());sql.exec('COMMIT');return r;}catch(e){sql.exec('ROLLBACK');throw e;}}};
   const call=async(path,{method='GET',key,data,version,origin='https://kqede0113.github.io',deviceKey='a'.repeat(43)}={})=>{
     const headers={'Origin':origin};if(deviceKey)headers['X-Device-Key']=deviceKey;if(key)headers.Authorization='Bearer '+key;if(data!==undefined)headers['Content-Type']='application/json';if(version)headers['If-Match']=String(version);
@@ -60,4 +60,31 @@ test('private room boundaries, safe imports and edit/delete conflicts remain enf
  assert.equal((await call('/api/entries/import-1',{method:'PUT',key:a.key,data:{entry:{...entry,amount:900},expectedVersion:1}})).status,409);
  assert.equal((await call('/api/entries/import-1',{method:'DELETE',key:a.key,version:1})).status,409);
  assert.equal((await call('/api/entries/import-1',{method:'DELETE',key:a.key,version:2})).status,200);
+});
+test('eating out is optional, kept when an older client edits, and split from home spending',async()=>{
+ const {call,sql}=fixture();const room=(await call('/api/calendars',{method:'POST',data:{name:'楓'}})).data;const key=room.key,calendar=await digest(key);
+ sql.prepare("INSERT INTO entries(id,calendar_id,date,type,name,amount,member_id,version,updated_at) VALUES(?,?,'2026-08-02','昼食','定食',2100,?,4,1)").run('old-home',calendar,room.device.id);
+ const created=await call('/api/entries/eat-1',{method:'PUT',key,data:{entry:{id:'eat-1',date:'2026-11-03',amount:1800,eatingOut:1},expectedVersion:null}});
+ assert.equal(created.status,200);assert.equal(created.data.entry.eatingOut,1);
+ const again=await call('/api/entries/eat-1',{method:'PUT',key,data:{entry:{id:'eat-1',date:'2026-11-03',amount:1800,eatingOut:true},expectedVersion:null}});
+ assert.equal(again.status,200);assert.equal(again.data.entry.version,1);assert.equal(again.data.entry.eatingOut,1);
+ const home=await call('/api/entries/home-1',{method:'PUT',key,data:{entry:{id:'home-1',date:'2026-11-04',amount:900},expectedVersion:null}});
+ assert.equal(home.data.entry.eatingOut,0);
+ const kept=await call('/api/entries/eat-1',{method:'PUT',key,data:{entry:{id:'eat-1',date:'2026-11-03',amount:1900},expectedVersion:1}});
+ assert.equal(kept.status,200);assert.equal(kept.data.entry.amount,1900);assert.equal(kept.data.entry.eatingOut,1);
+ const cleared=await call('/api/entries/eat-1',{method:'PUT',key,data:{entry:{id:'eat-1',date:'2026-10-20',amount:1900,eatingOut:0},expectedVersion:2}});
+ assert.equal(cleared.status,200);assert.equal(cleared.data.entry.date,'2026-10-20');assert.equal(cleared.data.entry.eatingOut,0);
+ assert.equal((await call('/api/entries/eat-1',{method:'PUT',key,data:{entry:{id:'eat-1',date:'2026-10-20',amount:1900,eatingOut:2},expectedVersion:3}})).status,400);
+ assert.equal((await call('/api/entries?month=2026-08',{key})).data.entries[0].eatingOut,0);
+ await call('/api/entries/eat-2',{method:'PUT',key,data:{entry:{id:'eat-2',date:'2026-11-08',amount:700,eatingOut:1},expectedVersion:null}});
+ const listed=await call('/api/entries?month=2026-11',{key});
+ assert.equal(listed.data.entries.find(e=>e.id==='home-1').eatingOut,0);
+ assert.equal(listed.data.entries.find(e=>e.id==='eat-2').eatingOut,1);
+ assert.equal(listed.data.entries.find(e=>e.id==='old-home'),undefined);
+ const byMonth=Object.fromEntries(listed.data.months.map(m=>[m.month,m]));
+ assert.deepEqual(byMonth['2026-08'],{month:'2026-08',total:2100,eatingOutAmount:0,eatingOutCount:0});
+ assert.deepEqual(byMonth['2026-10'],{month:'2026-10',total:1900,eatingOutAmount:0,eatingOutCount:0});
+ assert.deepEqual(byMonth['2026-11'],{month:'2026-11',total:1600,eatingOutAmount:700,eatingOutCount:1});
+ assert.equal((await call('/api/entries/eat-2',{method:'PUT',key,data:{entry:{id:'eat-2',date:'2026-11-08',amount:500,eatingOut:0},expectedVersion:9}})).status,409);
+ assert.equal((await call('/api/entries?month=2026-11',{key})).data.entries.find(e=>e.id==='eat-2').eatingOut,1);
 });
