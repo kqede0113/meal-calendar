@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import worker,{digest} from '../backend/worker/index.js';
 function fixture() {
-  const sql=new DatabaseSync(':memory:');sql.exec('PRAGMA foreign_keys=ON');sql.exec(readFileSync(new URL('../backend/drizzle/0000_shared_calendar.sql',import.meta.url),'utf8'));sql.exec(readFileSync(new URL('../backend/drizzle/0001_device_profiles.sql',import.meta.url),'utf8'));sql.exec(readFileSync(new URL('../backend/drizzle/0002_name_sessions.sql',import.meta.url),'utf8'));sql.exec(readFileSync(new URL('../backend/drizzle/0003_eating_out.sql',import.meta.url),'utf8'));
+  const sql=new DatabaseSync(':memory:');sql.exec('PRAGMA foreign_keys=ON');sql.exec(readFileSync(new URL('../backend/drizzle/0000_shared_calendar.sql',import.meta.url),'utf8'));sql.exec(readFileSync(new URL('../backend/drizzle/0001_device_profiles.sql',import.meta.url),'utf8'));sql.exec(readFileSync(new URL('../backend/drizzle/0002_name_sessions.sql',import.meta.url),'utf8'));sql.exec(readFileSync(new URL('../backend/drizzle/0003_eating_out.sql',import.meta.url),'utf8'));sql.exec(readFileSync(new URL('../backend/drizzle/0004_recovery_codes.sql',import.meta.url),'utf8'));
   const db={prepare(query){const s={args:[],bind(...args){this.args=args;return this;},async first(){return sql.prepare(query).get(...this.args)||null;},async all(){return {results:sql.prepare(query).all(...this.args)};},async run(){const result=sql.prepare(query).run(...this.args);return {meta:{changes:result.changes}};}};return s;},async batch(statements){sql.exec('BEGIN');try{const r=[];for(const s of statements)r.push(await s.all());sql.exec('COMMIT');return r;}catch(e){sql.exec('ROLLBACK');throw e;}}};
   const call=async(path,{method='GET',key,data,version,origin='https://kqede0113.github.io',deviceKey='a'.repeat(43)}={})=>{
     const headers={'Origin':origin};if(deviceKey)headers['X-Device-Key']=deviceKey;if(key)headers.Authorization='Bearer '+key;if(data!==undefined)headers['Content-Type']='application/json';if(version)headers['If-Match']=String(version);
@@ -125,4 +125,35 @@ test('Kqede and ゆかだよんよん stay on their existing devices while new n
  assert.equal(second.status,200);assert.equal(second.data.locked,true);assert.equal(second.data.device.name,'ゆかだよんよん');
  assert.equal((await call('/api/entries?month=2026-12',{key:formed.key,deviceKey:'f'.repeat(43)})).data.device.name,'Kqede');
  assert.equal((await call('/api/device',{method:'POST',key:formed.key,deviceKey:'h'.repeat(43),data:{name:'Kqede'}})).status,403);
+});
+test('a recovery link binds a new device to an existing member and a wrong code does not',async()=>{
+ const {call,sql}=fixture();const key='m'.repeat(43),calendar=await digest(key);
+ sql.prepare('INSERT INTO calendars(id,created_at) VALUES(?,0)').run(calendar);
+ sql.prepare('INSERT INTO members(id,calendar_id,name) VALUES(?,?,?)').run('mem-kqede',calendar,'Kqede');
+ sql.prepare('INSERT INTO members(id,calendar_id,name) VALUES(?,?,?)').run('mem-yuka',calendar,'ゆかだよんよん');
+ sql.prepare('INSERT INTO name_sessions(calendar_id,device_hash,member_id) VALUES(?,?,?)').run(calendar,await digest('a'.repeat(43)),'mem-kqede');
+ sql.prepare("INSERT INTO entries(id,calendar_id,date,type,name,amount,member_id,eating_out,version,updated_at) VALUES(?,?,'2026-12-04','購入','',1500,'mem-kqede',0,1,1)").run('kept-meal',calendar);
+ const membersBefore=sql.prepare('SELECT * FROM members ORDER BY id').all();
+ assert.equal((await call('/api/recovery',{method:'POST',key,deviceKey:'c'.repeat(43)})).status,401);
+ const minted=await call('/api/recovery',{method:'POST',key,deviceKey:'a'.repeat(43)});
+ assert.equal(minted.status,200);assert.equal(minted.data.name,'Kqede');assert.match(minted.data.code,/^[a-zA-Z0-9_-]{43}$/);
+ const other=await call('/api/calendars',{method:'POST',deviceKey:'b'.repeat(43),data:{name:'別'}});
+ assert.equal((await call('/api/recover',{method:'POST',key:other.data.key,deviceKey:'c'.repeat(43),data:{code:minted.data.code}})).status,403);
+ assert.equal((await call('/api/recover',{method:'POST',key,deviceKey:'c'.repeat(43),data:{code:'short'}})).status,400);
+ assert.equal((await call('/api/recover',{method:'POST',key,deviceKey:'c'.repeat(43),data:{code:'z'.repeat(43)}})).status,403);
+ assert.equal((await call('/api/device',{method:'POST',key,deviceKey:'c'.repeat(43),data:{name:'Kqede'}})).status,403);
+ const joined=await call('/api/recover',{method:'POST',key,deviceKey:'c'.repeat(43),data:{code:minted.data.code}});
+ assert.equal(joined.status,200);assert.equal(joined.data.device.id,'mem-kqede');assert.equal(joined.data.locked,true);
+ const read=await call('/api/entries?month=2026-12',{key,deviceKey:'c'.repeat(43)});
+ assert.equal(read.data.device.name,'Kqede');assert.equal(read.data.entries[0].amount,1500);
+ const added=await call('/api/entries/from-new',{method:'PUT',key,deviceKey:'c'.repeat(43),data:{entry:{id:'from-new',date:'2026-12-05',amount:400},expectedVersion:null}});
+ assert.equal(added.status,200);assert.equal(added.data.entry.memberId,'mem-kqede');
+ const again=await call('/api/recovery',{method:'POST',key,deviceKey:'a'.repeat(43)});
+ assert.equal((await call('/api/recover',{method:'POST',key,deviceKey:'d'.repeat(43),data:{code:minted.data.code}})).status,403);
+ assert.equal((await call('/api/recover',{method:'POST',key,deviceKey:'d'.repeat(43),data:{code:again.data.code}})).data.device.name,'Kqede');
+ assert.deepEqual(sql.prepare('SELECT id,name FROM members WHERE calendar_id=? ORDER BY id').all(calendar).map(row=>({id:row.id,name:row.name})),membersBefore.map(({id,name})=>({id,name})));
+ const limitId=await digest(`recover:${calendar}:${await digest('e'.repeat(43))}`);
+ sql.prepare('INSERT INTO creation_limits(id,count,expires_at) VALUES(?,30,?)').run(limitId,Date.now()+86400000);
+ assert.equal((await call('/api/recover',{method:'POST',key,deviceKey:'e'.repeat(43),data:{code:again.data.code}})).status,429);
+ assert.equal((await call('/api/entries?month=2026-12',{key,deviceKey:'e'.repeat(43)})).data.device,null);
 });

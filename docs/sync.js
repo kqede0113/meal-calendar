@@ -8,6 +8,8 @@ export class SyncAPI{
  list(month){return this.call('/api/entries?month='+encodeURIComponent(month));}
  create(name){return this.call('/api/calendars',{method:'POST',data:{name}});}
  registerName(name){return this.call('/api/device',{method:'POST',data:{name}});}
+ issueRecovery(){return this.call('/api/recovery',{method:'POST'});}
+ recover(code){return this.call('/api/recover',{method:'POST',data:{code}});}
  save(entry,expectedVersion){return this.call('/api/entries/'+encodeURIComponent(entry.id),{method:'PUT',data:{entry,expectedVersion}});}
  remove(id,version){return this.call('/api/entries/'+encodeURIComponent(id),{method:'DELETE',version});}
  import(entries){return this.call('/api/import',{method:'POST',data:{entries}});}

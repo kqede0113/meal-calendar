@@ -46,13 +46,30 @@ async function registerDevice(request,db,calendar,input){
  const updated=await members(db,calendar);
  return {device:person,members:updated,locked:pairLocked(updated)};
 }
+async function mintRecovery(db,calendar,actor){const code=newKey();await db.prepare('INSERT INTO recovery_codes(calendar_id,member_id,code_hash,created_at) VALUES(?,?,?,?) ON CONFLICT(calendar_id,member_id) DO UPDATE SET code_hash=excluded.code_hash,created_at=excluded.created_at').bind(calendar,actor.id,await digest(code),Date.now()).run();return {code,name:actor.name};}
+async function redeemRecovery(request,db,calendar,input){
+ const code=typeof input.code==='string'?input.code.trim():'';
+ if(!KEY.test(code))throw new HttpError(400,'引き継ぎコードを確認してください。');
+ const deviceHash=await digest(deviceKey(request)),limitId=await digest(`recover:${calendar}:${deviceHash}`);
+ await db.prepare('DELETE FROM creation_limits WHERE id=? AND expires_at<?').bind(limitId,Date.now()).run();
+ const limit=await db.prepare('INSERT INTO creation_limits(id,count,expires_at) VALUES(?,1,?) ON CONFLICT(id) DO UPDATE SET count=count+1 WHERE count<30 RETURNING count').bind(limitId,Date.now()+86400000).first();
+ if(!limit)throw new HttpError(429,'試した回数が多すぎます。しばらく待ってからもう一度お試しください。');
+ const row=await db.prepare('SELECT member_id FROM recovery_codes WHERE calendar_id=? AND code_hash=?').bind(calendar,await digest(code)).first();
+ const person=row&&await db.prepare('SELECT id,name FROM members WHERE calendar_id=? AND id=?').bind(calendar,row.member_id).first();
+ if(!person)throw new HttpError(403,'引き継ぎコードを確認してください。');
+ await db.prepare('INSERT INTO name_sessions(calendar_id,device_hash,member_id) VALUES(?,?,?) ON CONFLICT(calendar_id,device_hash) DO UPDATE SET member_id=excluded.member_id').bind(calendar,deviceHash,person.id).run();
+ const list=await members(db,calendar);
+ return {device:person,members:list,locked:pairLocked(list)};
+}
 async function route(request,env){const url=new URL(request.url),db=env.DB;if(url.pathname==='/')return Response.redirect(PAGE,302);if(url.pathname==='/api/health'&&request.method==='GET')return json({ok:true});if(!db)throw new HttpError(503,'共有保存を準備しています。少し待って再試行してください。');
   if(url.pathname==='/api/calendars'&&request.method==='POST'){const input=await body(request),name=cleanName(input.name),hash=await digest(deviceKey(request)),key=newKey(),calendar=await digest(key),memberId=crypto.randomUUID();const day=Math.floor(Date.now()/86400000),limitId=await digest(`${request.headers.get('cf-connecting-ip')||'unknown'}:${day}`);const limit=await db.prepare('INSERT INTO creation_limits(id,count,expires_at) VALUES(?,1,?) ON CONFLICT(id) DO UPDATE SET count=count+1 WHERE count<10 RETURNING count').bind(limitId,Date.now()+172800000).first();if(!limit)throw new HttpError(429,'すでに作成した共有リンクを使ってください。');await db.batch([db.prepare('INSERT INTO calendars(id,created_at) VALUES(?,?)').bind(calendar,Date.now()),db.prepare('INSERT INTO members(id,calendar_id,name) VALUES(?,?,?)').bind(memberId,calendar,name),db.prepare('INSERT INTO name_sessions(calendar_id,device_hash,member_id) VALUES(?,?,?)').bind(calendar,hash,memberId),db.prepare('DELETE FROM creation_limits WHERE expires_at<?').bind(Date.now())]);return json({key,device:{id:memberId,name},members:[{id:memberId,name}],locked:false},201);}
   const calendar=await authenticate(request,db);
   if(url.pathname==='/api/entries'&&request.method==='GET'){const month=url.searchParams.get('month');if(!MONTH.test(month||''))throw new HttpError(400,'月の指定を確認してください。');const result=await db.batch([db.prepare(`SELECT ${FIELDS} FROM entries WHERE calendar_id=? AND date LIKE ? ORDER BY date,updated_at`).bind(calendar,month+'-%'),db.prepare('SELECT id,name FROM members WHERE calendar_id=? ORDER BY rowid').bind(calendar),db.prepare("SELECT substr(date,1,7) AS month, SUM(amount) AS total, SUM(CASE WHEN eating_out<>0 THEN amount ELSE 0 END) AS eatingOutAmount, SUM(CASE WHEN eating_out<>0 THEN 1 ELSE 0 END) AS eatingOutCount FROM entries WHERE calendar_id=? GROUP BY substr(date,1,7) ORDER BY substr(date,1,7)").bind(calendar)]);const months=result[2].results.map(row=>({month:row.month,total:Number(row.total)||0,eatingOutAmount:Number(row.eatingOutAmount)||0,eatingOutCount:Number(row.eatingOutCount)||0}));return json({entries:result[0].results,members:result[1].results,months,locked:pairLocked(result[1].results),device:await device(request,db,calendar,false)});}
+  if(url.pathname==='/api/recover'&&request.method==='POST')return json(await redeemRecovery(request,db,calendar,await body(request)));
   if(url.pathname==='/api/device'&&request.method==='POST')return json(await registerDevice(request,db,calendar,await body(request)));
   if(url.pathname.startsWith('/api/members'))throw new HttpError(409,'ページを更新して、この端末の名前を登録してください。');
   const actor=await device(request,db,calendar);
+  if(url.pathname==='/api/recovery'&&request.method==='POST')return json(await mintRecovery(db,calendar,actor));
   if(url.pathname==='/api/import'&&request.method==='POST'){const input=await body(request);if(!Array.isArray(input.entries)||!input.entries.length||input.entries.length>100||!input.entries.every(validEntry))throw new HttpError(400,'記録の形式を確認してください。');const count=await db.prepare('SELECT count(*) AS n FROM entries WHERE calendar_id=?').bind(calendar).first();if(count.n+input.entries.length>30000)throw new HttpError(409,'記録件数の上限です。');await db.batch(input.entries.map(e=>db.prepare("INSERT INTO entries(id,calendar_id,date,type,name,amount,member_id,version,updated_at) VALUES(?,?,?,'購入','',?,?,1,?) ON CONFLICT(calendar_id,id) DO NOTHING").bind(e.id,calendar,e.date,e.amount,actor.id,Date.now())));return json({ok:true});}
   const match=/^\/api\/entries\/([a-zA-Z0-9_-]{1,80})$/.exec(url.pathname);
   if(match&&request.method==='PUT'){const {entry,expectedVersion}=await body(request);if(!validEntry(entry)||entry.id!==match[1])throw new HttpError(400,'買った日と、0円以上の整数の金額を入力してください。');const flag=eatingOutFlag(entry);let saved;
