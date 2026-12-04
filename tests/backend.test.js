@@ -88,3 +88,41 @@ test('eating out is optional, kept when an older client edits, and split from ho
  assert.equal((await call('/api/entries/eat-2',{method:'PUT',key,data:{entry:{id:'eat-2',date:'2026-11-08',amount:500,eatingOut:0},expectedVersion:9}})).status,409);
  assert.equal((await call('/api/entries?month=2026-11',{key})).data.entries.find(e=>e.id==='eat-2').eatingOut,1);
 });
+test('Kqede and ゆかだよんよん stay on their existing devices while new names and devices are refused',async()=>{
+ const {call,sql}=fixture();const key='m'.repeat(43),calendar=await digest(key),hashA=await digest('a'.repeat(43)),hashB=await digest('b'.repeat(43));
+ sql.prepare('INSERT INTO calendars(id,created_at) VALUES(?,0)').run(calendar);
+ sql.prepare('INSERT INTO members(id,calendar_id,name) VALUES(?,?,?)').run('mem-kqede',calendar,'Kqede');
+ sql.prepare('INSERT INTO members(id,calendar_id,name) VALUES(?,?,?)').run('mem-yuka',calendar,'ゆかだよんよん');
+ sql.prepare('INSERT INTO device_profiles(calendar_id,device_hash,member_id) VALUES(?,?,?)').run(calendar,hashA,'mem-kqede');
+ sql.prepare('INSERT INTO name_sessions(calendar_id,device_hash,member_id) VALUES(?,?,?)').run(calendar,hashB,'mem-yuka');
+ const membersBefore=sql.prepare('SELECT * FROM members ORDER BY id').all(),profilesBefore=sql.prepare('SELECT * FROM device_profiles ORDER BY device_hash').all();
+ const home=await call('/api/entries?month=2026-12',{key,deviceKey:'a'.repeat(43)});
+ assert.equal(home.status,200);assert.equal(home.data.locked,true);assert.equal(home.data.device.id,'mem-kqede');assert.equal(home.data.device.name,'Kqede');
+ assert.equal((await call('/api/entries?month=2026-12',{key,deviceKey:'b'.repeat(43)})).data.device.name,'ゆかだよんよん');
+ const back=await call('/api/device',{method:'POST',key,deviceKey:'a'.repeat(43),data:{name:'　Kqede　'}});
+ assert.equal(back.status,200);assert.equal(back.data.locked,true);assert.equal(back.data.device.id,'mem-kqede');
+ const switched=await call('/api/device',{method:'POST',key,deviceKey:'a'.repeat(43),data:{name:'ゆかだよんよん'}});
+ assert.equal(switched.status,200);assert.equal(switched.data.device.id,'mem-yuka');
+ assert.equal((await call('/api/device',{method:'POST',key,deviceKey:'a'.repeat(43),data:{name:'Kqede'}})).data.device.id,'mem-kqede');
+ for(const [deviceKey,name] of [['c'.repeat(43),'Kqede'],['d'.repeat(43),'新しい人'],['e'.repeat(43),'Ｋｑｅｄｅ']]){
+  const refused=await call('/api/device',{method:'POST',key,deviceKey,data:{name}});
+  assert.equal(refused.status,403);assert.match(refused.data.error,/確定しています/);
+ }
+ assert.deepEqual(sql.prepare('SELECT * FROM members ORDER BY id').all(),membersBefore);
+ assert.deepEqual(sql.prepare('SELECT * FROM device_profiles ORDER BY device_hash').all(),profilesBefore);
+ const sessions=sql.prepare('SELECT device_hash,member_id FROM name_sessions').all();
+ assert.equal(sessions.find(s=>s.device_hash===hashA).member_id,'mem-kqede');
+ assert.equal(sessions.find(s=>s.device_hash===hashB).member_id,'mem-yuka');
+ assert.equal(sessions.some(s=>s.device_hash===hashA||s.device_hash===hashB),true);assert.equal(sessions.length,2);
+ const saved=await call('/api/entries/meal-1',{method:'PUT',key,deviceKey:'a'.repeat(43),data:{entry:{id:'meal-1',date:'2026-12-04',amount:1200},expectedVersion:null}});
+ assert.equal(saved.status,200);assert.equal(saved.data.entry.memberId,'mem-kqede');
+ const stranger=await call('/api/entries?month=2026-12',{key,deviceKey:'c'.repeat(43)});
+ assert.equal(stranger.data.device,null);assert.equal(stranger.data.locked,true);assert.deepEqual(stranger.data.members.map(m=>m.name),['Kqede','ゆかだよんよん']);
+ assert.equal((await call('/api/entries/blocked',{method:'PUT',key,deviceKey:'c'.repeat(43),data:{entry:{id:'blocked',date:'2026-12-01',amount:1},expectedVersion:null}})).status,401);
+ const formed=(await call('/api/calendars',{method:'POST',deviceKey:'f'.repeat(43),data:{name:'Kqede'}})).data;
+ assert.equal(formed.locked,false);
+ const second=await call('/api/device',{method:'POST',key:formed.key,deviceKey:'g'.repeat(43),data:{name:'ゆかだよんよん'}});
+ assert.equal(second.status,200);assert.equal(second.data.locked,true);assert.equal(second.data.device.name,'ゆかだよんよん');
+ assert.equal((await call('/api/entries?month=2026-12',{key:formed.key,deviceKey:'f'.repeat(43)})).data.device.name,'Kqede');
+ assert.equal((await call('/api/device',{method:'POST',key:formed.key,deviceKey:'h'.repeat(43),data:{name:'Kqede'}})).status,403);
+});

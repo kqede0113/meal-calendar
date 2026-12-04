@@ -1,6 +1,8 @@
 const PAGE='https://kqede0113.github.io/meal-calendar/';
 const ID=/^[a-zA-Z0-9_-]{1,80}$/, KEY=/^[a-zA-Z0-9_-]{43}$/, MONTH=/^(?:19\d{2}|[2-9]\d{3})-(?:0[1-9]|1[0-2])$/;
 const FIELDS='id,date,amount,member_id AS memberId,eating_out AS eatingOut,version';
+const LOCKED_NAMES=['Kqede','ゆかだよんよん'];
+const LOCK_MESSAGE='この共有はKqedeとゆかだよんよんで確定しています。新しい端末や名前では入れません。';
 class HttpError extends Error{constructor(status,message){super(message);this.status=status;}}
 export async function digest(value){const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');}
 function newKey(){return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');}
@@ -22,8 +24,18 @@ async function device(request,db,calendar,required=true){
  }
  if(!result&&required)throw new HttpError(401,'登録済みの名前を入力してください。');return result;
 }
+function normalizedName(value){return typeof value==='string'?value.normalize('NFKC').trim():'';}
+function pairLocked(list){const names=new Set(list.map(m=>normalizedName(m.name)));return LOCKED_NAMES.every(name=>names.has(name));}
+async function knownDevice(db,calendar,hash){if(await db.prepare('SELECT 1 AS ok FROM name_sessions WHERE calendar_id=? AND device_hash=?').bind(calendar,hash).first())return true;return !!await db.prepare('SELECT 1 AS ok FROM device_profiles WHERE calendar_id=? AND device_hash=?').bind(calendar,hash).first();}
 async function registerDevice(request,db,calendar,input){
- const name=cleanName(input.name),hash=await digest(deviceKey(request));
+ const name=cleanName(input.name),hash=await digest(deviceKey(request)),list=await members(db,calendar);
+ if(pairLocked(list)){
+  if(!await knownDevice(db,calendar,hash))throw new HttpError(403,LOCK_MESSAGE);
+  const person=list.find(m=>normalizedName(m.name)===name&&LOCKED_NAMES.includes(name));
+  if(!person)throw new HttpError(403,LOCK_MESSAGE);
+  await db.prepare('INSERT INTO name_sessions(calendar_id,device_hash,member_id) VALUES(?,?,?) ON CONFLICT(calendar_id,device_hash) DO UPDATE SET member_id=excluded.member_id').bind(calendar,hash,person.id).run();
+  return {device:{id:person.id,name:person.name},members:list,locked:true};
+ }
  let person=await db.prepare('SELECT id,name FROM members WHERE calendar_id=? AND name=?').bind(calendar,name).first();
  if(!person){
   try{person=await db.prepare('INSERT INTO members(id,calendar_id,name) SELECT ?,?,? WHERE (SELECT count(*) FROM members WHERE calendar_id=?)<2 RETURNING id,name').bind(crypto.randomUUID(),calendar,name,calendar).first();}catch{}
@@ -31,12 +43,13 @@ async function registerDevice(request,db,calendar,input){
   if(!person)throw new HttpError(409,'2人の名前が登録済みです。登録済みの名前を入力してください。');
  }
  await db.prepare('INSERT INTO name_sessions(calendar_id,device_hash,member_id) VALUES(?,?,?) ON CONFLICT(calendar_id,device_hash) DO UPDATE SET member_id=excluded.member_id').bind(calendar,hash,person.id).run();
- return {device:person,members:await members(db,calendar)};
+ const updated=await members(db,calendar);
+ return {device:person,members:updated,locked:pairLocked(updated)};
 }
 async function route(request,env){const url=new URL(request.url),db=env.DB;if(url.pathname==='/')return Response.redirect(PAGE,302);if(url.pathname==='/api/health'&&request.method==='GET')return json({ok:true});if(!db)throw new HttpError(503,'共有保存を準備しています。少し待って再試行してください。');
-  if(url.pathname==='/api/calendars'&&request.method==='POST'){const input=await body(request),name=cleanName(input.name),hash=await digest(deviceKey(request)),key=newKey(),calendar=await digest(key),memberId=crypto.randomUUID();const day=Math.floor(Date.now()/86400000),limitId=await digest(`${request.headers.get('cf-connecting-ip')||'unknown'}:${day}`);const limit=await db.prepare('INSERT INTO creation_limits(id,count,expires_at) VALUES(?,1,?) ON CONFLICT(id) DO UPDATE SET count=count+1 WHERE count<10 RETURNING count').bind(limitId,Date.now()+172800000).first();if(!limit)throw new HttpError(429,'すでに作成した共有リンクを使ってください。');await db.batch([db.prepare('INSERT INTO calendars(id,created_at) VALUES(?,?)').bind(calendar,Date.now()),db.prepare('INSERT INTO members(id,calendar_id,name) VALUES(?,?,?)').bind(memberId,calendar,name),db.prepare('INSERT INTO name_sessions(calendar_id,device_hash,member_id) VALUES(?,?,?)').bind(calendar,hash,memberId),db.prepare('DELETE FROM creation_limits WHERE expires_at<?').bind(Date.now())]);return json({key,device:{id:memberId,name},members:[{id:memberId,name}]},201);}
+  if(url.pathname==='/api/calendars'&&request.method==='POST'){const input=await body(request),name=cleanName(input.name),hash=await digest(deviceKey(request)),key=newKey(),calendar=await digest(key),memberId=crypto.randomUUID();const day=Math.floor(Date.now()/86400000),limitId=await digest(`${request.headers.get('cf-connecting-ip')||'unknown'}:${day}`);const limit=await db.prepare('INSERT INTO creation_limits(id,count,expires_at) VALUES(?,1,?) ON CONFLICT(id) DO UPDATE SET count=count+1 WHERE count<10 RETURNING count').bind(limitId,Date.now()+172800000).first();if(!limit)throw new HttpError(429,'すでに作成した共有リンクを使ってください。');await db.batch([db.prepare('INSERT INTO calendars(id,created_at) VALUES(?,?)').bind(calendar,Date.now()),db.prepare('INSERT INTO members(id,calendar_id,name) VALUES(?,?,?)').bind(memberId,calendar,name),db.prepare('INSERT INTO name_sessions(calendar_id,device_hash,member_id) VALUES(?,?,?)').bind(calendar,hash,memberId),db.prepare('DELETE FROM creation_limits WHERE expires_at<?').bind(Date.now())]);return json({key,device:{id:memberId,name},members:[{id:memberId,name}],locked:false},201);}
   const calendar=await authenticate(request,db);
-  if(url.pathname==='/api/entries'&&request.method==='GET'){const month=url.searchParams.get('month');if(!MONTH.test(month||''))throw new HttpError(400,'月の指定を確認してください。');const result=await db.batch([db.prepare(`SELECT ${FIELDS} FROM entries WHERE calendar_id=? AND date LIKE ? ORDER BY date,updated_at`).bind(calendar,month+'-%'),db.prepare('SELECT id,name FROM members WHERE calendar_id=? ORDER BY rowid').bind(calendar),db.prepare("SELECT substr(date,1,7) AS month, SUM(amount) AS total, SUM(CASE WHEN eating_out<>0 THEN amount ELSE 0 END) AS eatingOutAmount, SUM(CASE WHEN eating_out<>0 THEN 1 ELSE 0 END) AS eatingOutCount FROM entries WHERE calendar_id=? GROUP BY substr(date,1,7) ORDER BY substr(date,1,7)").bind(calendar)]);const months=result[2].results.map(row=>({month:row.month,total:Number(row.total)||0,eatingOutAmount:Number(row.eatingOutAmount)||0,eatingOutCount:Number(row.eatingOutCount)||0}));return json({entries:result[0].results,members:result[1].results,months,device:await device(request,db,calendar,false)});}
+  if(url.pathname==='/api/entries'&&request.method==='GET'){const month=url.searchParams.get('month');if(!MONTH.test(month||''))throw new HttpError(400,'月の指定を確認してください。');const result=await db.batch([db.prepare(`SELECT ${FIELDS} FROM entries WHERE calendar_id=? AND date LIKE ? ORDER BY date,updated_at`).bind(calendar,month+'-%'),db.prepare('SELECT id,name FROM members WHERE calendar_id=? ORDER BY rowid').bind(calendar),db.prepare("SELECT substr(date,1,7) AS month, SUM(amount) AS total, SUM(CASE WHEN eating_out<>0 THEN amount ELSE 0 END) AS eatingOutAmount, SUM(CASE WHEN eating_out<>0 THEN 1 ELSE 0 END) AS eatingOutCount FROM entries WHERE calendar_id=? GROUP BY substr(date,1,7) ORDER BY substr(date,1,7)").bind(calendar)]);const months=result[2].results.map(row=>({month:row.month,total:Number(row.total)||0,eatingOutAmount:Number(row.eatingOutAmount)||0,eatingOutCount:Number(row.eatingOutCount)||0}));return json({entries:result[0].results,members:result[1].results,months,locked:pairLocked(result[1].results),device:await device(request,db,calendar,false)});}
   if(url.pathname==='/api/device'&&request.method==='POST')return json(await registerDevice(request,db,calendar,await body(request)));
   if(url.pathname.startsWith('/api/members'))throw new HttpError(409,'ページを更新して、この端末の名前を登録してください。');
   const actor=await device(request,db,calendar);
