@@ -1,0 +1,1 @@
+CREATE TABLE recovery_codes (calendar_id TEXT NOT NULL REFERENCES calendars(id), member_id TEXT NOT NULL REFERENCES members(id), code_hash TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (calendar_id, member_id));
